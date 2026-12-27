@@ -146,6 +146,7 @@ IOService* VoodooUARTController::probe(IOService* provider, SInt32* score) {
 
 bool VoodooUARTController::start(IOService* provider) {
     UInt32 reg;
+    IOService *prov = nullptr;
 //    int abp_width;
     if (!super::start(provider))
         return false;
@@ -162,7 +163,7 @@ bool VoodooUARTController::start(IOService* provider) {
     }
     transmit_action = OSMemberFunctionCast(IOCommandGate::Action, this, &VoodooUARTController::transmitDataGated);
     
-    IOService *prov = device.is_amd_acpi ? static_cast<IOService *>(device.acpi_device) : static_cast<IOService *>(device.pci_device);
+    prov = device.is_amd_acpi ? static_cast<IOService *>(device.acpi_device) : static_cast<IOService *>(device.pci_device);
     if (!prov || !prov->open(this)) {
         LOG("Could not open provider");
         goto exit;
