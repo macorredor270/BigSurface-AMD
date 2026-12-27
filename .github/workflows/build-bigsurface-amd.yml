@@ -1,0 +1,56 @@
+name: Build BigSurface-AMD (Surface Laptop 4 AMD)
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Checkout BigSurface-AMD
+        uses: actions/checkout@v4
+
+      - name: Download Lilu, VirtualSMC & MacKernelSDK
+        run: |
+          mkdir -p sdk_deps
+          curl -fL -o sdk_deps/Lilu.zip https://github.com/acidanthera/Lilu/releases/download/1.7.2/Lilu-1.7.2-DEBUG.zip
+          unzip -qo sdk_deps/Lilu.zip -d sdk_deps/Lilu
+          curl -fL -o sdk_deps/VirtualSMC.zip https://github.com/acidanthera/VirtualSMC/releases/download/1.3.8/VirtualSMC-1.3.8-DEBUG.zip
+          unzip -qo sdk_deps/VirtualSMC.zip -d sdk_deps/VirtualSMC
+          cp -R sdk_deps/Lilu/Lilu.kext Dependencies/
+          cp -R sdk_deps/VirtualSMC/Kexts/VirtualSMC.kext Dependencies/
+          cp -R sdk_deps/Lilu/Lilu.kext BigSurface/
+          cp -R sdk_deps/VirtualSMC/Kexts/VirtualSMC.kext BigSurface/
+          rm -rf MacKernelSDK
+          git clone --depth 1 https://github.com/acidanthera/MacKernelSDK MacKernelSDK
+
+      - name: Build BigSurface.kext (Release)
+        run: |
+          cd BigSurface
+          xcodebuild -project BigSurface.xcodeproj \
+            -scheme BigSurface \
+            -configuration Release \
+            -derivedDataPath ../build \
+            CODE_SIGNING_ALLOWED=NO \
+            ARCHS=x86_64 \
+            ONLY_ACTIVE_ARCH=NO \
+            build
+
+      - name: Verify and Package BigSurface-AMD.kext
+        run: |
+          mkdir -p dist
+          cp -R build/Build/Products/Release/BigSurface.kext dist/
+          ls -la dist/BigSurface.kext/Contents/PlugIns/
+          file dist/BigSurface.kext/Contents/MacOS/BigSurface
+          file dist/BigSurface.kext/Contents/PlugIns/VoodooSerial.kext/Contents/MacOS/VoodooSerial
+          file dist/BigSurface.kext/Contents/PlugIns/VoodooGPIO.kext/Contents/MacOS/VoodooGPIO
+          file dist/BigSurface.kext/Contents/PlugIns/BigSurfaceHIDDriver.kext/Contents/MacOS/BigSurfaceHIDDriver
+          file dist/BigSurface.kext/Contents/PlugIns/VoodooInput.kext/Contents/MacOS/VoodooInput
+          cd dist && zip -r ../BigSurface-AMD-Release.zip BigSurface.kext
+
+      - name: Upload BigSurface-AMD artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BigSurface-AMD-Release
+          path: BigSurface-AMD-Release.zip
