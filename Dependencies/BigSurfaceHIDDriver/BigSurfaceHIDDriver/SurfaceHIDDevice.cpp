@@ -74,7 +74,11 @@ IOReturn SurfaceHIDDevice::getReport(IOMemoryDescriptor *report, IOHIDReportType
     if (reportType == kIOHIDReportTypeFeature) {
         UInt8 report_id = options & 0xff;
         UInt16 buffer_len = report->getLength();
+        if (buffer_len == 0)
+            return kIOReturnSuccess;
         UInt8 *buffer = new UInt8[buffer_len];
+        if (!buffer)
+            return kIOReturnNoMemory;
         if (api->getRawReport(device, report_id, buffer, buffer_len) != kIOReturnSuccess) {
             LOG("Get feature report failed");
             delete[] buffer;
@@ -90,7 +94,11 @@ IOReturn SurfaceHIDDevice::setReport(IOMemoryDescriptor *report, IOHIDReportType
     if (reportType == kIOHIDReportTypeFeature || reportType == kIOHIDReportTypeOutput) {
         UInt8 report_id = options & 0xff;
         UInt16 buffer_len = report->getLength();
+        if (buffer_len == 0)
+            return kIOReturnSuccess;
         UInt8 *buffer = new UInt8[buffer_len];
+        if (!buffer)
+            return kIOReturnNoMemory;
         report->readBytes(0, buffer, buffer_len);
         api->setRawReport(device, report_id, reportType == kIOHIDReportTypeFeature, buffer, buffer_len);
         delete[] buffer;

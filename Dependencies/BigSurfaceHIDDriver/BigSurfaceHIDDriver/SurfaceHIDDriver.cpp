@@ -19,12 +19,16 @@ void SurfaceHIDDriver::eventReceived(SurfaceHIDNub *sender, SurfaceHIDDeviceType
     switch (device) {
         case SurfaceLegacyKeyboardDevice:
         case SurfaceKeyboardDevice:
+            if (len > 128)
+                len = 128;
             kbd_report->setLength(len);
             kbd_report->writeBytes(0, buffer, len);
             kbd_interrupt->interruptOccurred(nullptr, this, 0);
             break;
         case SurfaceTouchpadDevice:
             if (!legacy) {
+                if (len > 128)
+                    len = 128;
                 tpd_report->setLength(len);
                 tpd_report->writeBytes(0, buffer, len);
                 tpd_interrupt->interruptOccurred(nullptr, this, 0);
@@ -97,7 +101,7 @@ bool SurfaceHIDDriver::start(IOService *provider) {
         LOG("Could not start keyboard device");
         goto exit;
     }
-    kbd_report = IOBufferMemoryDescriptor::withCapacity(32, kIODirectionNone);
+    kbd_report = IOBufferMemoryDescriptor::withCapacity(128, kIODirectionNone);
     kbd_interrupt = IOInterruptEventSource::interruptEventSource(this, OSMemberFunctionCast(IOInterruptEventAction, this, &SurfaceHIDDriver::keyboardInputReceived));
     if (!kbd_interrupt) {
         LOG("Could not create keyboard interrupt event!");
@@ -123,7 +127,7 @@ bool SurfaceHIDDriver::start(IOService *provider) {
             LOG("Could not start Surface touchpad device");
             goto exit;
         }
-        tpd_report = IOBufferMemoryDescriptor::withCapacity(32, kIODirectionNone);
+        tpd_report = IOBufferMemoryDescriptor::withCapacity(128, kIODirectionNone);
         tpd_interrupt = IOInterruptEventSource::interruptEventSource(this, OSMemberFunctionCast(IOInterruptEventAction, this, &SurfaceHIDDriver::touchpadInputReceived));
         if (!tpd_interrupt) {
             LOG("Could not create touchpad interrupt event!");

@@ -27,8 +27,8 @@ enum SurfaceSerialEventRegistryType {
 #define SSH_MSG_LENGTH_UNKNOWN  (SSH_MSG_CACHE_SIZE+1)
 #define SSH_RING_BUFFER_SIZE    10
 #define SSH_RING_BUFFER_NEXT(pos)   ((pos) + 1) % SSH_RING_BUFFER_SIZE
-#define SSH_ACK_TIMEOUT         50
-#define SSH_CMD_TRAIL_CNT       3
+#define SSH_ACK_TIMEOUT         100
+#define SSH_CMD_TRAIL_CNT       5
 #define SSH_WAIT_TIMEOUT        (SSH_ACK_TIMEOUT * SSH_CMD_TRAIL_CNT)
 
 
@@ -104,10 +104,26 @@ private:
 
     struct WaitingRequest {
         queue_entry entry;
-        bool    waiting;
+        bool    waiting {false};
+        bool    completed {false};
+        bool    linked {false};
+        UInt16  req_id {0};
+        UInt8*  data {nullptr};
+        UInt16  data_len {0};
+    };
+
+    struct SendCommandArgs {
+        UInt8   tc;
+        UInt8   tid;
+        UInt8   iid;
+        UInt8   cid;
+        UInt8*  payload;
+        UInt16  payload_len;
+        bool    seq;
         UInt16  req_id;
-        UInt8*  data;
-        UInt16  data_len;
+        UInt8*  rx_buffer;
+        UInt16  rx_buffer_len;
+        bool    wait_response;
     };
 
     struct PendingCommand {
@@ -184,11 +200,11 @@ private:
     
     void _process(UInt8* buffer, UInt16 length);
     
-    IOReturn sendCommandGated(UInt8 *tx_buffer, UInt16 *len, bool *seq);
+    IOReturn sendCommandGated(SendCommandArgs *args);
     
     void commandTimeout(IOTimerEventSource* timer);
     
-    IOReturn waitResponse(UInt16 *req_id, UInt8 *buffer, UInt16 *buffer_len);
+    IOReturn sendAndWaitGated(SendCommandArgs *args);
     
     IOReturn sendEventCommand(SurfaceSerialEventRegistryType type, UInt8 tc, UInt8 iid, bool enable);
     

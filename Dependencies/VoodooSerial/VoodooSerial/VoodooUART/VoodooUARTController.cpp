@@ -508,8 +508,11 @@ IOReturn VoodooUARTController::transmitDataGated(UInt8* buffer, UInt16* length) 
     interrupt_simulator->setTimeoutUS(1);
     sleep = command_gate->commandSleep(&write_complete, deadline, THREAD_INTERRUPTIBLE);
     
-    if (sleep == THREAD_TIMED_OUT) {
+    if (sleep != THREAD_AWAKENED) {
         LOG("Timeout waiting for transfer request");
+        bus.tx_buffer = nullptr;
+        bus.tx_buffer_len = 0;
+        toggleInterruptType(UART_IER_ENABLE_TX_EMPTY_INT | UART_IER_ENABLE_THRE_INT_MODE, false);
         return kIOReturnTimeout;
     }
     return kIOReturnSuccess;

@@ -66,25 +66,26 @@ int find_sync_bytes(UInt8 *buffer, UInt16 len) {
 }
 
 void SurfaceSerialHubDriver::bufferReceived(VoodooUARTController *sender, UInt8 *buffer, UInt16 length) {
-    if (!awake)
+    if (!awake || !buffer || length == 0)
         return;
-    if (SSH_RING_BUFFER_NEXT(last) == current && ring_buffer[current].filled_len) {
+    int next = SSH_RING_BUFFER_NEXT(last);
+    if (__atomic_load_n(&ring_buffer[next].filled_len, __ATOMIC_ACQUIRE) != 0) {
         LOG("Overrun!");
         return;
     }
     
-    last = SSH_RING_BUFFER_NEXT(last);
     if (length > fifo_size)
         length = fifo_size;
-    memcpy(ring_buffer[last].buffer, buffer, length);
-    ring_buffer[last].filled_len = length;
+    memcpy(ring_buffer[next].buffer, buffer, length);
+    __atomic_store_n(&ring_buffer[next].filled_len, length, __ATOMIC_RELEASE);
+    last = next;
     uart_interrupt->interruptOccurred(nullptr, this, 0);
 }
 
 void SurfaceSerialHubDriver::processReceivedBuffer(IOInterruptEventSource *sender, int count) {
-    while (ring_buffer[current].filled_len) {
-        _process(ring_buffer[current].buffer, ring_buffer[current].filled_len);
-        ring_buffer[current].filled_len = 0;
+    while (UInt16 filled = __atomic_load_n(&ring_buffer[current].filled_len, __ATOMIC_ACQUIRE)) {
+        _process(ring_buffer[current].buffer, filled);
+        __atomic_store_n(&ring_buffer[current].filled_len, 0, __ATOMIC_RELEASE);
         current = SSH_RING_BUFFER_NEXT(current);
     }
 }
@@ -98,15 +99,25 @@ void SurfaceSerialHubDriver::_process(UInt8 *buffer, UInt16 length) {
             rx_msg.pos = 1;
             rx_msg.cache[0] = SSH_SYN_BYTE_1;
         } else {
-            rx_msg.cache[rx_msg.pos++] = SSH_SYN_BYTE_1;
+            if (rx_msg.pos < SSH_MSG_CACHE_SIZE) {
+                rx_msg.cache[rx_msg.pos++] = SSH_SYN_BYTE_1;
+            } else {
+                rx_msg.pos = 0;
+                rx_msg.len = SSH_MSG_LENGTH_UNKNOWN;
+            }
         }
         rx_msg.partial_syn = false;
     }
     int end = find_sync_bytes(buffer, length);
     if (end != -1) {    // found sync bytes
         if (end > 0) {
-            memcpy(rx_msg.cache+rx_msg.pos, buffer, end);
-            rx_msg.pos += end;
+            if (rx_msg.pos + end <= SSH_MSG_CACHE_SIZE) {
+                memcpy(rx_msg.cache+rx_msg.pos, buffer, end);
+                rx_msg.pos += end;
+            } else {
+                rx_msg.pos = 0;
+                rx_msg.len = SSH_MSG_LENGTH_UNKNOWN;
+            }
         }
         if (rx_msg.pos > 0) {  // a message is completed
             processMessage();
@@ -114,20 +125,37 @@ void SurfaceSerialHubDriver::_process(UInt8 *buffer, UInt16 length) {
             length -= end;
         }
         rx_msg.pos = 2;
+        rx_msg.len = SSH_MSG_LENGTH_UNKNOWN;
         rx_msg.cache[0] = SSH_SYN_BYTE_1;
         rx_msg.cache[1] = SSH_SYN_BYTE_2;
-        _process(buffer+2, length-2);
+        if (length >= 2)
+            _process(buffer+2, length-2);
     } else {
-        if (buffer[length-1] == SSH_SYN_BYTE_1) {
-            memcpy(rx_msg.cache+rx_msg.pos, buffer, length-1);
-            rx_msg.pos += length-1;
-            rx_msg.partial_syn = true;
-        } else {
-            memcpy(rx_msg.cache+rx_msg.pos, buffer, length);
-            rx_msg.pos += length;
+        UInt16 copy_len = (buffer[length-1] == SSH_SYN_BYTE_1) ? (length - 1) : length;
+        if (rx_msg.pos + copy_len > SSH_MSG_CACHE_SIZE) {
+            LOG("rx_msg cache overflow prevented (pos=%u, add=%u)", rx_msg.pos, copy_len);
+            rx_msg.pos = 0;
+            rx_msg.len = SSH_MSG_LENGTH_UNKNOWN;
+            rx_msg.partial_syn = false;
+            return;
         }
-        if (rx_msg.pos >= 5 && rx_msg.len == SSH_MSG_LENGTH_UNKNOWN)
-            rx_msg.len = reinterpret_cast<SurfaceSerialMessage *>(rx_msg.cache)->frame.length+10;
+        if (copy_len > 0) {
+            memcpy(rx_msg.cache+rx_msg.pos, buffer, copy_len);
+            rx_msg.pos += copy_len;
+        }
+        if (buffer[length-1] == SSH_SYN_BYTE_1)
+            rx_msg.partial_syn = true;
+        if (rx_msg.pos >= 5 && rx_msg.len == SSH_MSG_LENGTH_UNKNOWN) {
+            UInt16 expected = reinterpret_cast<SurfaceSerialMessage *>(rx_msg.cache)->frame.length + 10;
+            if (expected <= SSH_MSG_CACHE_SIZE)
+                rx_msg.len = expected;
+            else {
+                rx_msg.pos = 0;
+                rx_msg.len = SSH_MSG_LENGTH_UNKNOWN;
+                rx_msg.partial_syn = false;
+                return;
+            }
+        }
         if (rx_msg.pos == rx_msg.len) {  // a message is completed
             processMessage();
             if (rx_msg.partial_syn) {  // certainly another message
@@ -142,9 +170,14 @@ void SurfaceSerialHubDriver::_process(UInt8 *buffer, UInt16 length) {
 #define ERR_DUMP_MSG(str) err_dump(getName(), str, rx_msg.cache, rx_msg.pos)
 
 IOReturn SurfaceSerialHubDriver::processMessage() {
+    auto resetRx = [this]() {
+        rx_msg.pos = 0;
+        rx_msg.len = SSH_MSG_LENGTH_UNKNOWN;
+    };
     if (rx_msg.pos < 10) {
         sendNAK();
         ERR_DUMP_MSG("Message received incomplete! Protential data loss!");
+        resetRx();
         return kIOReturnError;
     }
     SurfaceSerialMessage *message = reinterpret_cast<SurfaceSerialMessage *>(rx_msg.cache);
@@ -157,16 +190,19 @@ IOReturn SurfaceSerialHubDriver::processMessage() {
     if (message->syn != SSH_SYN_BYTES) {
         sendNAK();
         ERR_DUMP_MSG("syn btyes error!");
+        resetRx();
         return kIOReturnError;
     }
     if (message->frame_crc != crc_ccitt_false(CRC_INITIAL, rx_msg.cache+2, sizeof(SurfaceSerialFrame))) {
         sendNAK();
         ERR_DUMP_MSG("frame crc error!");
+        resetRx();
         return kIOReturnError;
     }
     if (rx_msg.pos != message->frame.length+10) {
         sendNAK();
         ERR_DUMP_MSG("data length error!");
+        resetRx();
         return kIOReturnError;
     }
     switch (message->frame.type) {
@@ -174,6 +210,7 @@ IOReturn SurfaceSerialHubDriver::processMessage() {
             if (rx_msg.cache[SSH_PAYLOAD_OFFSET]!=0xFF || rx_msg.cache[SSH_PAYLOAD_OFFSET+1]!=0xFF) {
                 sendNAK();
                 ERR_DUMP_MSG("payload crc for ACK should be 0xFFFF!");
+                resetRx();
                 return kIOReturnError;
             }
             qe_foreach_element_safe(cmd, &pending_list, entry) {
@@ -206,6 +243,12 @@ IOReturn SurfaceSerialHubDriver::processMessage() {
         case SSH_FRAME_TYPE_DATA_SEQ:
             sendACK(message->frame.seq_id);
         case SSH_FRAME_TYPE_DATA_NSQ:
+            if (message->frame.length < sizeof(SurfaceSerialCommand)) {
+                sendNAK();
+                ERR_DUMP_MSG("command length too short!");
+                resetRx();
+                return kIOReturnError;
+            }
             command = reinterpret_cast<SurfaceSerialCommand *>(rx_msg.cache+SSH_PAYLOAD_OFFSET);
             rx_data = command->data;
             rx_data_len = message->frame.length - sizeof(SurfaceSerialCommand);
@@ -214,6 +257,7 @@ IOReturn SurfaceSerialHubDriver::processMessage() {
             if (crc != calc_crc) {
                 sendNAK();
                 ERR_DUMP_MSG("payload crc error!");
+                resetRx();
                 return kIOReturnError;
             }
             if (command->request_id >= SSH_REQID_MIN) { // a message
@@ -222,11 +266,17 @@ IOReturn SurfaceSerialHubDriver::processMessage() {
                         found = true;
                         if (rx_data_len) {
                             req->data = new UInt8[rx_data_len];
-                            req->data_len = rx_data_len;
-                            memcpy(req->data, rx_data, rx_data_len);
+                            if (req->data) {
+                                req->data_len = rx_data_len;
+                                memcpy(req->data, rx_data, rx_data_len);
+                            }
+                        }
+                        req->completed = true;
+                        if (req->linked) {
+                            remqueue(&req->entry);
+                            req->linked = false;
                         }
                         command_gate->commandWakeup(&req->waiting);
-                        remqueue(&req->entry);
                         break;
                     }
                 }
@@ -257,11 +307,11 @@ IOReturn SurfaceSerialHubDriver::processMessage() {
         default:
             sendNAK();
             ERR_DUMP_MSG("Unknown message type!");
+            resetRx();
             return kIOReturnError;
     }
     
-    rx_msg.pos = 0;
-    rx_msg.len = SSH_MSG_LENGTH_UNKNOWN;
+    resetRx();
     
     return kIOReturnSuccess;
 }
@@ -296,50 +346,71 @@ UInt16 SurfaceSerialHubDriver::sendCommand(UInt8 tc, UInt8 tid, UInt8 iid, UInt8
     if (!awake)
         return 0;
     
-    UInt16 len = sizeof(SurfaceSerialMessage)+sizeof(SurfaceSerialCommand)+payload_len+2;
-    UInt8 *buffer = new UInt8[len];
+    SendCommandArgs args {};
+    args.tc = tc;
+    args.tid = tid;
+    args.iid = iid;
+    args.cid = cid;
+    args.payload = payload;
+    args.payload_len = payload_len;
+    args.seq = seq;
+    args.req_id = 0;
+    args.wait_response = false;
     
-    SurfaceSerialMessage *msg = reinterpret_cast<SurfaceSerialMessage *>(buffer);
-    msg->syn = SSH_SYN_BYTES;
-    msg->frame.type = seq ? SSH_FRAME_TYPE_DATA_SEQ : SSH_FRAME_TYPE_DATA_NSQ;
-    msg->frame.length = payload_len + 8;
-    msg->frame.seq_id = seq_counter.getID();
-    msg->frame_crc = crc_ccitt_false(CRC_INITIAL, buffer+2, sizeof(SurfaceSerialFrame));
-    
-    SurfaceSerialCommand *cmd = reinterpret_cast<SurfaceSerialCommand *>(msg->payload);
-    cmd->type = SSH_PAYLOAD_TYPE_COMMAND;
-    cmd->target_category = tc;
-    cmd->target_id_out = tid;
-    cmd->target_id_in = 0x00;
-    cmd->instance_id = iid;
-    cmd->request_id = req_counter.getID();
-    cmd->command_id = cid;
-    
-    if (payload_len > 0)
-        memcpy(cmd->data, payload, payload_len);
-    
-    *(reinterpret_cast<UInt16 *>(cmd->data+payload_len)) = crc_ccitt_false(CRC_INITIAL, msg->payload, sizeof(SurfaceSerialCommand)+payload_len);
-    
-    if (command_gate->runAction(OSMemberFunctionCast(IOCommandGate::Action, this, &SurfaceSerialHubDriver::sendCommandGated), buffer, &len, &seq) != kIOReturnSuccess) {
+    if (command_gate->runAction(OSMemberFunctionCast(IOCommandGate::Action, this, &SurfaceSerialHubDriver::sendCommandGated), &args) != kIOReturnSuccess) {
         LOG("Sending command failed!");
-        delete[] buffer;
         return 0;
     }
     
-    return cmd->request_id;
+    return args.req_id;
 }
 
-IOReturn SurfaceSerialHubDriver::sendCommandGated(UInt8 *tx_buffer, UInt16 *len, bool *seq) {
+IOReturn SurfaceSerialHubDriver::sendCommandGated(SendCommandArgs *args) {
+    if (!awake)
+        return kIOReturnNotReady;
+    
+    UInt16 len = sizeof(SurfaceSerialMessage) + sizeof(SurfaceSerialCommand) + args->payload_len + 2;
+    UInt8 *tx_buffer = new UInt8[len];
+    if (!tx_buffer)
+        return kIOReturnNoMemory;
+    
+    SurfaceSerialMessage *msg = reinterpret_cast<SurfaceSerialMessage *>(tx_buffer);
+    msg->syn = SSH_SYN_BYTES;
+    msg->frame.type = args->seq ? SSH_FRAME_TYPE_DATA_SEQ : SSH_FRAME_TYPE_DATA_NSQ;
+    msg->frame.length = args->payload_len + 8;
+    msg->frame.seq_id = seq_counter.getID();
+    msg->frame_crc = crc_ccitt_false(CRC_INITIAL, tx_buffer + 2, sizeof(SurfaceSerialFrame));
+    
+    SurfaceSerialCommand *scmd = reinterpret_cast<SurfaceSerialCommand *>(msg->payload);
+    scmd->type = SSH_PAYLOAD_TYPE_COMMAND;
+    scmd->target_category = args->tc;
+    scmd->target_id_out = args->tid;
+    scmd->target_id_in = 0x00;
+    scmd->instance_id = args->iid;
+    scmd->request_id = req_counter.getID();
+    scmd->command_id = args->cid;
+    
+    if (args->payload_len > 0 && args->payload)
+        memcpy(scmd->data, args->payload, args->payload_len);
+    
+    *(reinterpret_cast<UInt16 *>(scmd->data + args->payload_len)) = crc_ccitt_false(CRC_INITIAL, msg->payload, sizeof(SurfaceSerialCommand) + args->payload_len);
+    
     PendingCommand *cmd = new PendingCommand;
+    if (!cmd) {
+        delete[] tx_buffer;
+        return kIOReturnNoMemory;
+    }
     cmd->buffer = tx_buffer;
-    cmd->len = *len;
-    cmd->trial_count = *seq ? 1 : 0;   // if no ACK is needed, count is set to 0
+    cmd->len = len;
+    cmd->trial_count = args->seq ? 1 : 0;   // if no ACK is needed, count is set to 0
     cmd->timer = IOTimerEventSource::timerEventSource(this, OSMemberFunctionCast(IOTimerEventSource::Action, this, &SurfaceSerialHubDriver::commandTimeout));
     if (!cmd->timer) {
         LOG("Could not create timer for sending command!");
+        delete[] tx_buffer;
         delete cmd;
         return kIOReturnError;
     }
+    args->req_id = scmd->request_id;
     enqueue(&pending_list, &cmd->entry);
     
     work_loop->addEventSource(cmd->timer);
@@ -383,40 +454,75 @@ void SurfaceSerialHubDriver::commandTimeout(IOTimerEventSource* timer) {
 }
 
 IOReturn SurfaceSerialHubDriver::getResponse(UInt8 tc, UInt8 tid, UInt8 iid, UInt8 cid, UInt8 *payload, UInt16 payload_len, bool seq, UInt8 *buffer, UInt16 buffer_len) {
-    UInt16 req_id = sendCommand(tc, tid, iid, cid, payload, payload_len, seq);
+    if (!awake)
+        return kIOReturnNotReady;
     
-    if (req_id != 0)
-        return command_gate->runAction(OSMemberFunctionCast(IOCommandGate::Action, this, &SurfaceSerialHubDriver::waitResponse), &req_id, buffer, &buffer_len);
-    return kIOReturnError;
+    SendCommandArgs args {};
+    args.tc = tc;
+    args.tid = tid;
+    args.iid = iid;
+    args.cid = cid;
+    args.payload = payload;
+    args.payload_len = payload_len;
+    args.seq = seq;
+    args.req_id = 0;
+    args.rx_buffer = buffer;
+    args.rx_buffer_len = buffer_len;
+    args.wait_response = true;
+    
+    return command_gate->runAction(OSMemberFunctionCast(IOCommandGate::Action, this, &SurfaceSerialHubDriver::sendAndWaitGated), &args);
 }
 
-IOReturn SurfaceSerialHubDriver::waitResponse(UInt16 *req_id, UInt8 *buffer, UInt16 *buffer_len) {
-    AbsoluteTime abstime, deadline;
-    IOReturn sleep;
-    
+IOReturn SurfaceSerialHubDriver::sendAndWaitGated(SendCommandArgs *args) {
     WaitingRequest *w = new WaitingRequest;
+    if (!w)
+        return kIOReturnNoMemory;
     w->waiting = false;
-    w->req_id = *req_id;
+    w->completed = false;
+    w->linked = false;
     w->data = nullptr;
     w->data_len = 0;
+    
+    IOReturn ret = sendCommandGated(args);
+    if (ret != kIOReturnSuccess) {
+        delete w;
+        return ret;
+    }
+    
+    w->req_id = args->req_id;
     enqueue(&waiting_list, &w->entry);
+    w->linked = true;
     
-    nanoseconds_to_absolutetime(SSH_WAIT_TIMEOUT * 1000000, &abstime);
+    AbsoluteTime abstime, deadline;
+    nanoseconds_to_absolutetime((UInt64)SSH_WAIT_TIMEOUT * 1000000ULL, &abstime);
     clock_absolutetime_interval_to_deadline(abstime, &deadline);
-    sleep = command_gate->commandSleep(&w->waiting, deadline, THREAD_INTERRUPTIBLE);
     
-    if (sleep == THREAD_TIMED_OUT) {
-        LOG("Timeout waiting for response");
+    IOReturn sleep = THREAD_AWAKENED;
+    while (!w->completed) {
+        sleep = command_gate->commandSleep(&w->waiting, deadline, THREAD_INTERRUPTIBLE);
+        if (sleep == THREAD_TIMED_OUT || sleep == THREAD_INTERRUPTED)
+            break;
+    }
+    
+    if (w->linked) {
         remqueue(&w->entry);
+        w->linked = false;
+    }
+    
+    if (!w->completed) {
+        LOG("Timeout waiting for response");
+        if (w->data)
+            delete[] w->data;
         delete w;
         return kIOReturnTimeout;
     }
-    if (*buffer_len != w->data_len)
-        DBG_LOG("Warning, given buffer_len(%d) and received data_len(%d) mismatched!", *buffer_len, w->data_len);
-    if (w->data_len) {
-        if (*buffer_len < w->data_len)
-            w->data_len = *buffer_len;
-        memcpy(buffer, w->data, w->data_len);
+    
+    if (args->rx_buffer_len != w->data_len)
+        DBG_LOG("Warning, given buffer_len(%d) and received data_len(%d) mismatched!", args->rx_buffer_len, w->data_len);
+    if (w->data_len && w->data) {
+        UInt16 copy_len = (args->rx_buffer_len < w->data_len) ? args->rx_buffer_len : w->data_len;
+        if (args->rx_buffer && copy_len > 0)
+            memcpy(args->rx_buffer, w->data, copy_len);
         delete[] w->data;
     }
     delete w;
